@@ -261,28 +261,64 @@ async function processOne() {
   }
 }
 
+// Safe diagnostics: never print the raw SDK error/message, token, key, or URL.
+let startupStage = 'initializing';
+function stage(name) { startupStage = name; console.log(`STEP: ${name}`); }
+async function withDeadline(promise, ms = 45000) {
+  let timer;
+  try {
+    return await Promise.race([promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('HM_OPERATION_TIMEOUT')), ms);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+function safeFailure(error, where) {
+  const text = String(error?.message || '').toLowerCase();
+  const code = String(error?.code || error?.errorInfo?.code || '').toLowerCase();
+  if (text.includes('another worker owns')) return 'WORKER_BUSY: Another worker holds this bot lease. Stop the duplicate run or wait for the lease to expire.';
+  if (text.includes('hm_operation_timeout')) return 'OPERATION_TIMEOUT: This step exceeded 45 seconds. Check database existence/URL, network and service-account access.';
+  if (where === 'session_decrypt') return 'SESSION_DECRYPT_FAILED: Saved session could not be decrypted or restored. Keep the original encryption key, or unlink on your phone and remove ONLY the saved private/session before re-pairing.';
+  if (text.includes('invalid_grant') || text.includes('invalid jwt') || text.includes('invalid signature')) return 'AUTH_TOKEN_REJECTED: Google rejected the service-account token. Verify the key is active and belongs to this account; replace any revoked, mismatched or edited key.';
+  if (code.includes('permission') || text.includes('permission_denied') || text.includes('permission denied') || text.includes('insufficient permission')) return 'DATABASE_PERMISSION_DENIED: Check service-account IAM permissions and the database project. Admin SDK access is not fixed by making browser database rules public.';
+  if (where === 'firebase_auth') return 'FIREBASE_AUTH_FAILED: Could not obtain a Google access token. Check active service-account/key status. Correct JSON format alone does not prove credentials are authorized.';
+  if (text.includes('no saved session')) return 'PAIRING_REQUIRED: Enable DASHBOARD_PAIRING=true or run local pairing.';
+  if (where === 'database_lease' || where === 'session_read' || where === 'queue_recovery' || where === 'status_write') return 'DATABASE_ACCESS_FAILED: Verify Realtime Database exists, the URL matches its console URL, and the service account has access to that project.';
+  return 'WORKER_OPERATION_FAILED: Review the reported STEP. No raw exception is printed to protect credentials.';
+}
+
 process.on('SIGTERM', () => { stopping = true; });
 process.on('SIGINT', () => { stopping = true; });
 try {
-  await renewLease();
+  stage('firebase_auth');
+  await withDeadline(app.options.credential.getAccessToken());
+  console.log('AUTH_OK: Google accepted the service-account credentials.');
+  stage('database_lease');
+  await withDeadline(renewLease());
+  console.log('DATABASE_OK: Bot lease acquired.');
   leaseTimer = setInterval(() => {
     renewLease().then(() => publicStatus(connectionState)).catch(() => { locked = false; stopping = true; });
   }, 20000);
-  const saved = (await root.child('private/session').get()).val();
+  stage('session_read');
+  const saved = (await withDeadline(root.child('private/session').get())).val();
   if (saved) {
+    stage('session_decrypt');
     for (const [name, value] of Object.entries(decrypt(saved))) {
       if (!/^[a-zA-Z0-9_.@-]+\.json$/.test(name)) throw new Error('Unsafe session filename');
       await writeFile(join(dir, name), Buffer.from(value, 'base64'), { mode: 0o600 });
     }
   } else if (!pairMode && !dashboardPairing) throw new Error('No saved session: pair on your own computer first');
   // Previous worker may have crashed after a send. Do NOT resend processing jobs.
-  const previous = await root.child('jobs').orderByChild('status').equalTo('processing').get();
+  stage('queue_recovery');
+  const previous = await withDeadline(root.child('jobs').orderByChild('status').equalTo('processing').get());
   for (const [id] of Object.entries(previous.val() || {})) {
     await root.child(`jobs/${id}`).update({ status: 'uncertain', message: null, recipient: null, updatedAt: Date.now() });
   }
-  await publicStatus('connecting');
+  stage('status_write');
+  await withDeadline(publicStatus('connecting'));
+  stage('whatsapp_connect');
   await connect();
   backupTimer = setInterval(() => { persistSession().catch(() => { stopping = true; }); }, 5000);
+  stage('queue_loop');
   while (!stopping && Date.now() - started < maxRuntime) {
     paused = (await root.child('controls/paused').get()).val() === true;
     const commands = await root.child('commands').orderByChild('status').equalTo('pending').limitToFirst(10).get();
@@ -306,7 +342,8 @@ try {
   }
 } catch (error) {
   // No raw SDK errors or request payloads: these can contain credentials/PII.
-  console.error(['No saved session: pair on your own computer first', 'Another worker owns this bot'].includes(error.message) ? error.message : 'Worker stopped due to an error. Check configuration and Firebase access.');
+  console.error(`FAILED_STEP: ${startupStage}`);
+  console.error(safeFailure(error, startupStage));
   process.exitCode = 1;
 } finally {
   stopping = true;
