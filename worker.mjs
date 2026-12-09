@@ -1,0 +1,272 @@
+import { reserveGate } from './rate-limit.mjs';
+import makeWASocket, { useMultiFileAuthState, DisconnectReason } from '@whiskeysockets/baileys';
+import { initializeApp, cert, deleteApp } from 'firebase-admin/app';
+import { getDatabase } from 'firebase-admin/database';
+import pino from 'pino';
+import qr from 'qrcode-terminal';
+import { randomBytes, randomUUID, createCipheriv, createDecipheriv, createHash } from 'node:crypto';
+import { mkdtemp, readdir, readFile, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+// Personal, single-owner prototype. Never expose the Admin SDK to Flutter/web.
+const pairMode = process.argv.includes('--pair');
+const dashboardPairing = process.env.DASHBOARD_PAIRING === 'true';
+let paused = false;
+for (const key of ['FIREBASE_SERVICE_ACCOUNT_JSON', 'FIREBASE_DATABASE_URL', 'SESSION_ENCRYPTION_KEY', 'OWNER_UID']) {
+  if (!process.env[key]) throw new Error(`Missing environment variable: ${key}`);
+}
+const owner = process.env.OWNER_UID;
+if (/[.#$\[\]/]/.test(owner)) throw new Error('Invalid OWNER_UID');
+const encKey = Buffer.from(process.env.SESSION_ENCRYPTION_KEY, 'base64');
+if (encKey.length !== 32) throw new Error('SESSION_ENCRYPTION_KEY must be a base64-encoded 32-byte key');
+let app;
+try {
+  app = initializeApp({ credential: cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON)), databaseURL: process.env.FIREBASE_DATABASE_URL });
+} catch { throw new Error('Invalid Firebase credentials/configuration. Check secrets privately.'); }
+const db = getDatabase(app);
+const root = db.ref(`bots/${owner}`);
+const runId = randomUUID();
+const dir = await mkdtemp(join(tmpdir(), 'hm-wa-'));
+const maxRuntime = Math.min(3300, Math.max(60, Number(process.env.MAX_RUNTIME_SECONDS || 3300))) * 1000;
+const gap = Math.max(3600, Number(process.env.MESSAGE_GAP_SECONDS || 3600)) * 1000;
+const started = Date.now();
+let sock, connected = false, stopping = false, locked = false, sessionInvalid = false, leaseTimer, backupTimer;
+let persistChain = Promise.resolve();
+let lastSessionDigest = '';
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const hashPhone = phone => createHash('sha256').update(phone).digest('hex');
+const indiaDay = () => new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10);
+let connectionState = 'offline';
+const publicStatus = async status => {
+  connectionState = status;
+  await root.child('status').set({ connection: status, paused, runId, updatedAt: Date.now(), startedAt: started, endsAt: started + maxRuntime });
+};
+
+function encrypt(value) {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', encKey, iv);
+  const ciphertext = Buffer.concat([cipher.update(JSON.stringify(value), 'utf8'), cipher.final()]);
+  return { iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), ciphertext: ciphertext.toString('base64') };
+}
+function decrypt(value) {
+  const decipher = createDecipheriv('aes-256-gcm', encKey, Buffer.from(value.iv, 'base64'));
+  decipher.setAuthTag(Buffer.from(value.tag, 'base64'));
+  return JSON.parse(Buffer.concat([decipher.update(Buffer.from(value.ciphertext, 'base64')), decipher.final()]).toString('utf8'));
+}
+async function saveSessionNow() {
+  if (sessionInvalid || !locked) return;
+  const files = {};
+  for (const name of (await readdir(dir)).sort()) {
+    if (name.endsWith('.json')) files[name] = (await readFile(join(dir, name))).toString('base64');
+  }
+  if (files['creds.json']) {
+    const digest = createHash('sha256').update(JSON.stringify(files)).digest('hex');
+    if (digest === lastSessionDigest) return;
+    await root.child('private/session').set(encrypt(files));
+    lastSessionDigest = digest;
+  }
+}
+function persistSession() {
+  persistChain = persistChain.then(saveSessionNow);
+  return persistChain;
+}
+async function renewLease() {
+  const now = Date.now();
+  const result = await root.child('private/lease').transaction(current => {
+    if (current && current.runId !== runId && current.expiresAt > now) return;
+    return { runId, expiresAt: now + 90000 };
+  });
+  locked = result.committed;
+  if (!locked) throw new Error('Another worker owns this bot');
+}
+async function connect() {
+  const { state, saveCreds } = await useMultiFileAuthState(dir);
+  sock = makeWASocket({ auth: state, logger: pino({ level: 'silent' }), markOnlineOnConnect: false, syncFullHistory: false });
+  sock.ev.on('creds.update', () => {
+    saveCreds().then(() => persistSession()).catch(() => { stopping = true; console.error('Session persistence failed; stopping.'); });
+  });
+  sock.ev.on('connection.update', async update => {
+    try {
+      if (update.qr) {
+        if (pairMode) {
+          console.log('Scan on YOUR PRIVATE terminal: WhatsApp > Linked devices > Link a device.');
+          qr.generate(update.qr, { small: true });
+        } else if (dashboardPairing) {
+          await root.child('pairing').set({ qr: update.qr, expiresAt: Date.now() + 45000 });
+          await publicStatus('awaiting_qr');
+        } else {
+          console.error('Session requires login. Run npm run pair on your own computer. QR is NOT printed in Actions.');
+          stopping = true;
+        }
+      }
+      if (update.connection === 'open') {
+        connected = true;
+        await root.child('pairing').remove();
+        await persistSession();
+        await publicStatus('connected');
+        console.log('WhatsApp connected.');
+        if (pairMode) {
+          console.log('Pairing complete. Saving session for 15 seconds; no messages sent in pairing mode.');
+          setTimeout(() => { stopping = true; }, 15000);
+        }
+      }
+      if (update.connection === 'close') {
+        connected = false;
+        await root.child('pairing').remove();
+        await publicStatus('disconnected');
+        const code = update.lastDisconnect?.error?.output?.statusCode;
+        if (code === DisconnectReason.loggedOut) {
+          sessionInvalid = true;
+          await persistChain.catch(() => {});
+          await root.child('private/session').remove();
+          console.error('Logged out. Pair locally again.');
+          stopping = true;
+        } else if (!stopping) {
+          await sleep(5000);
+          if (!stopping) await connect();
+        }
+      }
+    } catch {
+      console.error('Connection/session operation failed; stopping.');
+      stopping = true;
+    }
+  });
+  // Best-effort STOP handling for direct phone-number JIDs (not all LID cases).
+  sock.ev.on('messages.upsert', async ({ messages }) => {
+    for (const m of messages || []) {
+      if (m.key?.fromMe) continue;
+      const jid = m.key?.remoteJidAlt?.endsWith('@s.whatsapp.net') ? m.key.remoteJidAlt : m.key?.remoteJid;
+      if (!jid?.endsWith('@s.whatsapp.net')) continue;
+      const text = m.message?.conversation || m.message?.extendedTextMessage?.text || '';
+      if (!['stop', 'unsubscribe', 'band', 'band karo'].includes(text.trim().toLowerCase())) continue;
+      const key = hashPhone('+' + jid.split('@')[0]);
+      try {
+        const recipient = root.child(`recipients/${key}`);
+        if ((await recipient.get()).exists()) await recipient.update({ enabled: false, optedOutAt: Date.now() });
+      } catch { stopping = true; }
+    }
+  });
+}
+async function processOne() {
+  if (!connected || !locked || pairMode || stopping || paused) return;
+  await renewLease(); // Must succeed before claiming ANY message.
+  const jobs = await root.child('jobs').orderByChild('status').equalTo('pending').limitToFirst(50).get();
+  for (const [id, job] of Object.entries(jobs.val() || {})) {
+    if (!connected || stopping) return;
+    if (job.notBefore > Date.now()) continue;
+    const jobRef = root.child(`jobs/${id}`);
+    const valid = /^\+[1-9]\d{7,14}$/.test(job.recipient || '') && typeof job.message === 'string' && job.message.length > 0 && job.message.length <= 2000 && Number.isFinite(job.expiresAt);
+    if (!valid || job.expiresAt <= Date.now()) {
+      await jobRef.update({ status: 'cancelled', reason: 'invalid_or_expired', updatedAt: Date.now() });
+      continue;
+    }
+    const phoneHash = hashPhone(job.recipient);
+    // Database rules require a separately provisioned administrator allowlist.
+    const allowed = (await root.child(`recipients/${phoneHash}`).get()).val();
+    if (!allowed || allowed.enabled !== true || allowed.consentRecorded !== true) {
+      await jobRef.update({ status: 'blocked', reason: 'recipient_not_allowed', updatedAt: Date.now() });
+      continue;
+    }
+    const claim = await jobRef.transaction(current => {
+      if (!current || current.status !== 'pending') return;
+      return { ...current, status: 'processing', runId, updatedAt: Date.now() };
+    });
+    if (!claim.committed) continue;
+    // Job payloads are immutable to app clients; send the claimed snapshot.
+    const claimed = claim.snapshot.val();
+    const now = Date.now(), day = indiaDay();
+    // One atomic gate covers BOTH global interval and per-recipient daily limit.
+    // Reservation counts even if sending fails: deliberately conservative.
+    const reservation = await root.child('private/dispatchGate').transaction(current =>
+      reserveGate(current, { now, day, phoneHash, id, gap })
+    );
+    if (!reservation.committed) {
+      await jobRef.update({ status: 'pending', runId: null, updatedAt: Date.now() });
+      continue;
+    }
+    await root.child('limits').set({ nextAllowedAt: now + gap, updatedAt: Date.now() });
+    // Verify connection/lease and expiry after the reservation. Never automatically
+    // retry a job once sendMessage may have been called: delivery can be uncertain.
+    try {
+      await renewLease();
+      const latestAllowed = (await root.child(`recipients/${phoneHash}`).get()).val();
+      const latestControls = (await root.child('controls').get()).val();
+      if (!connected || stopping || latestControls?.paused || !latestAllowed?.enabled || !latestAllowed?.consentRecorded || claimed.expiresAt <= Date.now()) throw new Error('unavailable');
+      const result = await sock.sendMessage(`${claimed.recipient.slice(1)}@s.whatsapp.net`, { text: claimed.message });
+      await persistSession();
+      await jobRef.update({ status: 'submitted', whatsappMessageId: result?.key?.id || null, message: null, recipient: null, updatedAt: Date.now() });
+      console.log('One reminder submitted. Delivery is not confirmed by this prototype.');
+    } catch {
+      await jobRef.update({ status: 'uncertain', message: null, recipient: null, updatedAt: Date.now() });
+      console.error('Submission uncertain; manual review required. No automatic resend.');
+    }
+    return;
+  }
+}
+
+process.on('SIGTERM', () => { stopping = true; });
+process.on('SIGINT', () => { stopping = true; });
+try {
+  await renewLease();
+  leaseTimer = setInterval(() => {
+    renewLease().then(() => publicStatus(connectionState)).catch(() => { locked = false; stopping = true; });
+  }, 20000);
+  const saved = (await root.child('private/session').get()).val();
+  if (saved) {
+    for (const [name, value] of Object.entries(decrypt(saved))) {
+      if (!/^[a-zA-Z0-9_.@-]+\.json$/.test(name)) throw new Error('Unsafe session filename');
+      await writeFile(join(dir, name), Buffer.from(value, 'base64'), { mode: 0o600 });
+    }
+  } else if (!pairMode && !dashboardPairing) throw new Error('No saved session: pair on your own computer first');
+  // Previous worker may have crashed after a send. Do NOT resend processing jobs.
+  const previous = await root.child('jobs').orderByChild('status').equalTo('processing').get();
+  for (const [id] of Object.entries(previous.val() || {})) {
+    await root.child(`jobs/${id}`).update({ status: 'uncertain', message: null, recipient: null, updatedAt: Date.now() });
+  }
+  await publicStatus('connecting');
+  await connect();
+  backupTimer = setInterval(() => { persistSession().catch(() => { stopping = true; }); }, 5000);
+  while (!stopping && Date.now() - started < maxRuntime) {
+    paused = (await root.child('controls/paused').get()).val() === true;
+    const commands = await root.child('commands').orderByChild('status').equalTo('pending').limitToFirst(10).get();
+    for (const [id, command] of Object.entries(commands.val() || {})) {
+      const commandRef = root.child(`commands/${id}`);
+      if (command.createdAt < Date.now() - 120000 || command.action !== 'logout') {
+        await commandRef.update({ status: 'expired' });
+        continue;
+      }
+      await commandRef.update({ status: 'done' });
+      stopping = true;
+      sessionInvalid = true;
+      await persistChain.catch(() => {});
+      await root.child('private/session').remove();
+      // Local credentials are discarded too; fallback: unlink from phone if offline.
+      try { if (connected) await sock.logout(); } catch {}
+      await publicStatus('logged_out');
+    }
+    if (!stopping) await processOne();
+    await sleep(5000);
+  }
+} catch (error) {
+  // No raw SDK errors or request payloads: these can contain credentials/PII.
+  console.error(['No saved session: pair on your own computer first', 'Another worker owns this bot'].includes(error.message) ? error.message : 'Worker stopped due to an error. Check configuration and Firebase access.');
+  process.exitCode = 1;
+} finally {
+  stopping = true;
+  clearInterval(leaseTimer);
+  clearInterval(backupTimer);
+  try { if (locked) await persistSession(); } catch { process.exitCode = 1; }
+  try { sock?.end(undefined); } catch {}
+  if (locked) {
+    try {
+      await root.child('pairing').remove();
+      await publicStatus(sessionInvalid ? 'logged_out' : 'offline');
+      await root.child('private/lease').transaction(current => current?.runId === runId ? null : undefined);
+    } catch {}
+  }
+  await rm(dir, { recursive: true, force: true });
+  await deleteApp(app);
+  // Some socket timers may linger after end(). Auth has already been flushed.
+  process.exit(process.exitCode || 0);
+}

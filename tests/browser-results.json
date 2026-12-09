@@ -1,0 +1,14 @@
+{
+  "checks": [
+    "Login page renders without CDN dependencies",
+    "Read-only demo loads sample metrics",
+    "All 5 navigation tabs work",
+    "Queue status filtering works",
+    "Demo mutation is blocked explicitly",
+    "Demo recipient writes are blocked",
+    "Mobile navigation and viewport overflow check pass",
+    "Demo exit returns to login"
+  ],
+  "browser_errors": [],
+  "live_firebase_or_whatsapp_tested": false
+}

@@ -1,0 +1,126 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "bots": {
+      "$uid": {
+        "private": {
+          ".read": false,
+          ".write": false
+        },
+        "status": {
+          ".read": "auth != null && auth.uid === $uid && root.child('admins').child(auth.uid).val() === true"
+        },
+        "jobs": {
+          ".read": "auth != null && auth.uid === $uid && root.child('admins').child(auth.uid).val() === true",
+          ".indexOn": [
+            "status"
+          ],
+          "$jobId": {
+            ".write": "(auth != null && auth.uid === $uid && root.child('admins').child(auth.uid).val() === true) && ((!data.exists() && newData.child('status').val() === 'pending') || (data.child('status').val() === 'pending' && newData.child('status').val() === 'cancelled' && newData.child('recipient').val() === data.child('recipient').val() && newData.child('message').val() === data.child('message').val() && newData.child('notBefore').val() === data.child('notBefore').val() && newData.child('expiresAt').val() === data.child('expiresAt').val()))",
+            ".validate": "newData.hasChildren(['recipient', 'message', 'status', 'notBefore', 'expiresAt'])",
+            "recipient": {
+              ".validate": "newData.isString() && newData.val().matches(/^\\+[1-9][0-9]{7,14}$/)"
+            },
+            "message": {
+              ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 2000"
+            },
+            "status": {
+              ".validate": "newData.val() === 'pending' || (data.val() === 'pending' && newData.val() === 'cancelled')"
+            },
+            "notBefore": {
+              ".validate": "newData.isNumber() && (data.exists() || (newData.val() >= now - 60000 && newData.val() <= now + 86400000))"
+            },
+            "expiresAt": {
+              ".validate": "newData.isNumber() && (data.exists() || (newData.val() > newData.parent().child('notBefore').val() && newData.val() <= now + 172800000))"
+            },
+            "$other": {
+              ".validate": false
+            },
+            "updatedAt": {
+              ".validate": "newData.isNumber()"
+            }
+          }
+        },
+        "pairing": {
+          ".read": "auth != null && auth.uid === $uid && root.child('admins').child(auth.uid).val() === true",
+          ".write": false
+        },
+        "limits": {
+          ".read": "auth != null && auth.uid === $uid && root.child('admins').child(auth.uid).val() === true",
+          ".write": false
+        },
+        "controls": {
+          ".read": "auth != null && auth.uid === $uid && root.child('admins').child(auth.uid).val() === true",
+          ".write": "auth != null && auth.uid === $uid && root.child('admins').child(auth.uid).val() === true",
+          ".validate": "newData.hasChildren(['paused', 'updatedAt'])",
+          "paused": {
+            ".validate": "newData.isBoolean()"
+          },
+          "updatedAt": {
+            ".validate": "newData.isNumber()"
+          },
+          "$other": {
+            ".validate": false
+          }
+        },
+        "recipients": {
+          ".read": "auth != null && auth.uid === $uid && root.child('admins').child(auth.uid).val() === true",
+          "$hash": {
+            ".write": "auth != null && auth.uid === $uid && root.child('admins').child(auth.uid).val() === true",
+            ".validate": "newData.hasChildren(['phone', 'label', 'enabled', 'consentRecorded', 'updatedAt'])",
+            "phone": {
+              ".validate": "newData.isString() && newData.val().matches(/^\\+[1-9][0-9]{7,14}$/)"
+            },
+            "label": {
+              ".validate": "newData.isString() && newData.val().length <= 80"
+            },
+            "enabled": {
+              ".validate": "newData.isBoolean()"
+            },
+            "consentRecorded": {
+              ".validate": "newData.isBoolean()"
+            },
+            "updatedAt": {
+              ".validate": "newData.isNumber()"
+            },
+            "optedOutAt": {
+              ".validate": "newData.isNumber()"
+            },
+            "$other": {
+              ".validate": false
+            }
+          }
+        },
+        "commands": {
+          ".read": "auth != null && auth.uid === $uid && root.child('admins').child(auth.uid).val() === true",
+          ".indexOn": [
+            "status"
+          ],
+          "$id": {
+            ".write": "auth != null && auth.uid === $uid && root.child('admins').child(auth.uid).val() === true && !data.exists()",
+            ".validate": "newData.hasChildren(['action', 'status', 'createdAt'])",
+            "action": {
+              ".validate": "newData.val() === 'logout'"
+            },
+            "status": {
+              ".validate": "newData.val() === 'pending'"
+            },
+            "createdAt": {
+              ".validate": "newData.isNumber() && newData.val() >= now - 60000 && newData.val() <= now + 60000"
+            },
+            "$other": {
+              ".validate": false
+            }
+          }
+        }
+      }
+    },
+    "admins": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid",
+        ".write": false
+      }
+    }
+  }
+}
