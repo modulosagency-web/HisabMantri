@@ -1,1 +1,50 @@
+name: HisabMantri WhatsApp worker (prototype)
 
+on:
+  workflow_dispatch:
+  # Optional scheduled checks; NOT an always-on server.
+  # schedule:
+  #   - cron: '17 */6 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hisabmantri-whatsapp-worker
+  cancel-in-progress: false
+
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    environment: whatsapp
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+
+      - name: Syntax check
+        run: |
+          npm run check
+          npm test
+
+      - name: Process permitted reminder jobs
+        env:
+          FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+          FIREBASE_DATABASE_URL: ${{ secrets.FIREBASE_DATABASE_URL }}
+          SESSION_ENCRYPTION_KEY: ${{ secrets.SESSION_ENCRYPTION_KEY }}
+          OWNER_UID: ${{ secrets.OWNER_UID }}
+          DASHBOARD_PAIRING: 'true'
+          MAX_RUNTIME_SECONDS: '3300'
+          MESSAGE_GAP_SECONDS: '3600'
+        run: npm start
