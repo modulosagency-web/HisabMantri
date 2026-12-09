@@ -4,7 +4,7 @@ import { initializeApp, cert, deleteApp } from 'firebase-admin/app';
 import { getDatabase } from 'firebase-admin/database';
 import pino from 'pino';
 import qr from 'qrcode-terminal';
-import { randomBytes, randomUUID, createCipheriv, createDecipheriv, createHash } from 'node:crypto';
+import { randomBytes, randomUUID, createCipheriv, createDecipheriv, createHash, createPrivateKey } from 'node:crypto';
 import { mkdtemp, readdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,10 +20,66 @@ const owner = process.env.OWNER_UID;
 if (/[.#$\[\]/]/.test(owner)) throw new Error('Invalid OWNER_UID');
 const encKey = Buffer.from(process.env.SESSION_ENCRYPTION_KEY, 'base64');
 if (encKey.length !== 32) throw new Error('SESSION_ENCRYPTION_KEY must be a base64-encoded 32-byte key');
+// BEGIN SAFE FIREBASE VALIDATOR
+function loadFirebaseConfig(env) {
+  const fail = code => { throw new Error(code); };
+  let raw = (env.FIREBASE_SERVICE_ACCOUNT_JSON || '').replace(/^\uFEFF/, '').trim();
+  if (!raw) fail('FB_JSON_EMPTY: Set FIREBASE_SERVICE_ACCOUNT_JSON in the workflow environment or repository secrets.');
+  if (raw.startsWith('```')) fail('FB_JSON_CODE_FENCE: Paste only the JSON file content, without Markdown backticks.');
+  let account;
+  try { account = JSON.parse(raw); }
+  catch { fail('FB_JSON_INVALID: Secret is not valid JSON. Paste the COMPLETE downloaded service-account file, not its filename or one field.'); }
+  // Accept a JSON object accidentally encoded as one additional JSON string.
+  if (typeof account === 'string') {
+    try { account = JSON.parse(account); }
+    catch { fail('FB_JSON_DOUBLE_ENCODED: Recopy the original service-account JSON object without wrapping it in quotes.'); }
+  }
+  if (!account || typeof account !== 'object' || Array.isArray(account)) {
+    fail('FB_JSON_NOT_OBJECT: Secret must contain the complete service-account JSON object.');
+  }
+  if (account.apiKey || account.authDomain || account.appId) {
+    fail('FB_WRONG_WEB_CONFIG: This is browser firebaseConfig, not a service-account key. Download it from Project settings > Service accounts.');
+  }
+  if (account.type !== 'service_account') {
+    fail('FB_WRONG_ACCOUNT_TYPE: Expected type service_account. Download a Firebase Admin SDK service-account key.');
+  }
+  for (const name of ['project_id', 'client_email', 'private_key']) {
+    if (typeof account[name] !== 'string' || !account[name].trim()) {
+      fail(`FB_MISSING_${name.toUpperCase()}: Required field is absent or empty. Recopy the complete downloaded JSON file.`);
+    }
+  }
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(account.client_email)) {
+    fail('FB_EMAIL_INVALID: client_email is malformed. Recopy the original file without editing its fields.');
+  }
+  // JSON.parse normally decodes these already; normalize accidental double escaping.
+  account.private_key = account.private_key.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n');
+  if (!account.private_key.includes('-----BEGIN PRIVATE KEY-----') || !account.private_key.includes('-----END PRIVATE KEY-----')) {
+    fail('FB_KEY_HEADERS_MISSING: private_key is incomplete or is not the original PEM private key. Download/re-copy the service-account JSON.');
+  }
+  let parsedKey;
+  try { parsedKey = createPrivateKey(account.private_key); }
+  catch { fail('FB_KEY_PEM_INVALID: private_key cannot be parsed. It may be truncated or edited. Download/re-copy the original JSON; do not manually rebuild it.'); }
+  if (parsedKey.asymmetricKeyType !== 'rsa') {
+    fail('FB_KEY_NOT_RSA: Expected the original Google service-account RSA private key.');
+  }
+  let url;
+  try { url = new URL((env.FIREBASE_DATABASE_URL || '').trim()); }
+  catch { fail('FB_DATABASE_URL_INVALID: Paste the Realtime Database HTTPS URL, not a console URL.'); }
+  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || (url.pathname !== '/' && url.pathname !== '') ||
+      !/^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:firebaseio\.com|firebasedatabase\.app)$/.test(url.hostname)) {
+    fail('FB_DATABASE_URL_INVALID: Expected an HTTPS Firebase Realtime Database root URL without a path or query.');
+  }
+  return { account, databaseURL: url.origin };
+}
+// END SAFE FIREBASE VALIDATOR
+const firebase = loadFirebaseConfig(process.env);
 let app;
 try {
-  app = initializeApp({ credential: cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON)), databaseURL: process.env.FIREBASE_DATABASE_URL });
-} catch { throw new Error('Invalid Firebase credentials/configuration. Check secrets privately.'); }
+  app = initializeApp({ credential: cert(firebase.account), databaseURL: firebase.databaseURL });
+} catch {
+  throw new Error('FB_ADMIN_INIT_FAILED: JSON/key format passed local validation, but Admin SDK initialization failed. Check the original service-account file.');
+}
+console.log('Firebase credentials format validated. Checking network/database access next.');
 const db = getDatabase(app);
 const root = db.ref(`bots/${owner}`);
 const runId = randomUUID();
